@@ -155,16 +155,17 @@ class RecycleRecordResource extends Resource
                     ->label("备注")
                     ->limit(30)
                     ->tooltip(fn ($state): string => $state ?? ""),
+                // 列表只加载缩略图（140x140，适配 70px 2x 屏），避免下载原图拖慢页面；
+                // 缩略图懒生成并缓存（见 ThumbnailController），原图仍在「查看/编辑」页展示。
                 Tables\Columns\ImageColumn::make("image_preview")
                     ->label("现场照片")
-                    ->disk("public")
                     ->square()
                     ->width(70)
                     ->height(70)
                     ->stacked()
                     ->getStateUsing(
                         fn (RecycleRecord $record): array => array_slice(
-                            $record->display_image_paths ?? [],
+                            $record->displayImageThumbUrls(140, 140),
                             0,
                             self::LIST_PREVIEW_COUNT
                         )

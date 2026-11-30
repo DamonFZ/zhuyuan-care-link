@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Auth;
 use App\Http\Controllers\Api\AuthController;
+use App\Http\Controllers\ThumbnailController;
 
 /*
 |--------------------------------------------------------------------------
@@ -32,3 +33,7 @@ Route::middleware('wechat.proxy.auth')->group(function () {
         ]);
     });
 });
+
+// 图片缩略图（懒生成 + 本地缓存），供后台列表等小图场景使用，避免加载原图。
+// 路径放 query（?p=）而非 URL 段，避开宝塔 nginx 对图片扩展名的静态 location 拦截，零 nginx 改动。
+Route::get('/thumb', [ThumbnailController::class, 'show'])->name('thumb.show');

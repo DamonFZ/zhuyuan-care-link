@@ -150,4 +150,35 @@ class RecycleRecord extends Model
         }
         return url("storage/" . $path);
     }
+
+    /**
+     * 单张图片的缩略图 URL（懒生成，见 ThumbnailController）。
+     * 已是完整 http URL 的外链图无法本地缩放，直接返回原图 URL。
+     */
+    public function thumbnailUrl(?string $path, int $width = 120, int $height = 120): ?string
+    {
+        if (empty($path)) {
+            return null;
+        }
+        $trimmed = trim($path, "/");
+        if (str_starts_with($trimmed, "http")) {
+            return $trimmed;
+        }
+        // 路径放 query 参数 p：避免 URL 以图片扩展名结尾，被 nginx 静态图片 location 拦截
+        return url("/thumb") . "?p=" . rawurlencode($trimmed) . "&w=" . $width . "&h=" . $height;
+    }
+
+    /**
+     * 全部现场图片的缩略图 URL 数组（给后台列表等小图场景）。
+     * 与 full_image_urls 一一对应，但走缩略路由，列表渲染不再下载原图。
+     *
+     * @return string[]
+     */
+    public function displayImageThumbUrls(int $width = 120, int $height = 120): array
+    {
+        return array_values(array_filter(array_map(
+            fn (?string $path) => $this->thumbnailUrl($path, $width, $height),
+            $this->display_image_paths
+        )));
+    }
 }
