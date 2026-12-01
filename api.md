@@ -118,6 +118,11 @@ Accept: application/json
 }
 ```
 
+> 也支持用**用户名/姓名**登录：`{"username":"张回收","password":"secret123"}`。
+> `username` / `email` / `account` 三选一必填（`account` 为 `email` 的历史别名）。
+> 说明：当前 `users` 表无 `username` 字段，传 `username` 时按 `users.name` 匹配；查询统一限定 `password IS NOT NULL`，
+> 仅匹配员工账号、不与无密码的居民账号重名冲突；若匹配到多个同名员工账号，返回 `422` 提示「请使用邮箱登录」。
+
 **Tests 标签页**（断言 + 自动保存 token）
 
 ```javascript
@@ -159,9 +164,11 @@ pm.environment.set("token", json.data.token); // 后续请求默认用回收员�
 |---|---|---|---|
 | 密码错误 | `{"email":"recycler@test.com","password":"wrong"}` | 401 | `401` / `账号或密码错误` |
 | 缺密码 | `{"email":"recycler@test.com"}` | 422 | `422` / `请输入密码`，`data` 含字段错误 |
-| 缺账号 | `{"password":"secret123"}` | 422 | `422` / `请输入登录邮箱或账号` |
+| 缺账号 | `{"password":"secret123"}` | 422 | `422` / `请输入用户名或邮箱` |
+| 用 username 登录 | `{"username":"张回收","password":"secret123"}` | 200 | 按姓名匹配员工账号（password 非空） |
 | 用 account 字段登录 | `{"account":"operator@test.com","password":"secret123"}` | 200 | 验证 email/account 二选一可用 |
-| 居民账号无法登录 | `{"email":"resident@test.com","password":"任意"}` | 401 | 居民 password 为 NULL，无法通过此接口登录 |
+| 同名员工多个 | `{"username":"重名员工","password":"secret123"}` | 422 | `422` / `存在多个同名员工账号，请使用邮箱登录` |
+| 居民账号无法登录 | `{"username":"王居民","password":"任意"}` | 401 | 居民 password 为 NULL，`whereNotNull` 过滤后无匹配 |
 
 > 建议额外建一个请求登录 `operator@test.com`，在其 Tests 里 `pm.environment.set("operatorToken", json.data.token)`。
 
@@ -259,6 +266,8 @@ pm.environment.set("clothesPath", json.data.path); // 存给提交记录用
     "url": "http://carelink.damon.com/storage/recycle-records/xxx.png",
     "path": "recycle-records/xxx.png",
     "relativePath": "recycle-records/xxx.png",
+    "thumb_path": "recycle-records/thumbs/xxx.png",
+    "thumb_url": "http://carelink.damon.com/storage/recycle-records/thumbs/xxx.png",
     "dir": "recycle-records",
     "size": 1234,
     "mime": "image/png",
@@ -268,6 +277,10 @@ pm.environment.set("clothesPath", json.data.path); // 存给提交记录用
 ```
 
 > 提交回收记录时，把上传返回的 `path` 放进 `image_urls` 数组回传（1~30 张）；后端返回的 `full_image_urls` 已自动拼接成完整可访问 URL。
+>
+> **缩略图（仅 `dir=recycle-records`）**：上传成功后后端同步生成一张等比缩放缩略图（最大宽度 300px，JPEG/WebP 质量 75，自动纠正 EXIF 旋转方向），
+> 存到 `recycle-records/thumbs/<同名文件>`，通过 `thumb_path` / `thumb_url` 返回；生成失败时这两个字段回退为原图路径/URL（不阻断上传）。
+> 历史老数据可用 `php artisan recycle:generate-thumbs` 批量补齐（已存在则跳过，输出成功/跳过/失败统计）。
 
 **负向子用例**
 
@@ -339,12 +352,20 @@ pm.environment.set("recordId", json.data.id); // 存下新记录 id 给详情用
       "http://carelink.damon.com/storage/recycle-records/xxx.png",
       "http://carelink.damon.com/storage/recycle-records/yyy.png"
     ],
+    "thumb_image_urls": [
+      "http://carelink.damon.com/storage/recycle-records/thumbs/xxx.png",
+      "http://carelink.damon.com/storage/recycle-records/thumbs/yyy.png"
+    ],
     "created_at": "2026-11-20 03:08:41",
     "date": "2026-11-20",
     "user": { "id": 10, "name": "张回收", "role": "recycler" }
   }
 }
 ```
+
+> `thumb_image_urls` 与 `full_image_urls` 顺序一一对应：优先返回 `recycle-records/thumbs/` 下的缩略图 URL；
+> 若缩略图不存在（历史未生成 / 外链图），自动兜底返回对应的 `full_image_url`，保证前端不会出现裂图。
+> 该字段在提交、列表、详情、编辑接口的序列化中均会返回。
 
 **负向子用例**
 
@@ -414,6 +435,10 @@ pm.test("列表按创建时间倒序", () => {
           "http://carelink.damon.com/storage/recycle-records/xxx.png",
           "http://carelink.damon.com/storage/recycle-records/yyy.png"
         ],
+        "thumb_image_urls": [
+          "http://carelink.damon.com/storage/recycle-records/thumbs/xxx.png",
+          "http://carelink.damon.com/storage/recycle-records/thumbs/yyy.png"
+        ],
         "created_at": "2026-11-20 03:08:41",
         "date": "2026-11-20",
         "user": { "id": 10, "name": "张回收", "role": "recycler" }
@@ -466,7 +491,7 @@ pm.test("200 且含完整信息", () => {
   pm.expect(json.code).to.eql(200);
   pm.expect(json.data).to.include.keys(
     "id", "weight", "amount", "remark",
-    "image_urls", "full_image_urls", "created_at", "user"
+    "image_urls", "full_image_urls", "thumb_image_urls", "created_at", "user"
   );
 });
 ```
@@ -519,7 +544,7 @@ pm.test("编辑成功 200", () => {
 });
 pm.test("返回更新后的完整记录", () => {
   pm.expect(json.data).to.include.keys(
-    "id", "weight", "amount", "remark", "image_urls", "full_image_urls", "created_at", "user"
+    "id", "weight", "amount", "remark", "image_urls", "full_image_urls", "thumb_image_urls", "created_at", "user"
   );
 });
 ```

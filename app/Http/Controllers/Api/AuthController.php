@@ -13,17 +13,43 @@ class AuthController extends Controller
 {
     /**
      * 员工账号密码登录（回收业务 App / 后台操作员）
-     * 复用 users 表：以 email（或 account 别名）+ password 登录。
-     * 居民用户通过微信 openid 登录、password 为 NULL，无法走此接口，天然隔离。
+     * 复用 users 表：支持 username（用户名/姓名）、email、account 三选一 + password 登录。
+     *
+     * 字段说明：
+     *   - users 表当前无 username 字段，传 username 时按 users.name 匹配；
+     *   - 传 email / account 时按 users.email 匹配（account 为 email 历史别名）；
+     *   - 查询统一加 whereNotNull('password')，确保仅匹配员工账号，
+     *     不与无密码的居民账号（微信登录，password 为 NULL）重名冲突。
      *
      * POST /api/login
      */
     public function login(LoginRequest $request)
     {
-        $loginField = $request->input("email") ?: $request->input("account");
+        // 三选一：username 优先，其次 email，最后 account（历史别名）
+        $identifier = $request->input("username") ?: $request->input("email") ?: $request->input("account");
         $password   = $request->input("password");
+        $usingName  = $request->filled("username");
 
-        $user = User::where("email", $loginField)->first();
+        // 仅匹配有密码的员工账号，天然排除居民账号
+        $query = User::query()->whereNotNull("password");
+
+        if ($usingName) {
+            // 无 username 列，按 name（用户名/姓名）匹配；name 非唯一，需判重名
+            $matches = $query->where("name", $identifier)->get();
+
+            if ($matches->count() > 1) {
+                return response()->json([
+                    "code"    => 422,
+                    "message" => "存在多个同名员工账号，请使用邮箱登录",
+                    "data"    => null,
+                ], 422);
+            }
+
+            $user = $matches->first();
+        } else {
+            // email 唯一，直接取一条
+            $user = $query->where("email", $identifier)->first();
+        }
 
         if (!$user || empty($user->password) || !Hash::check($password, $user->password)) {
             return response()->json([

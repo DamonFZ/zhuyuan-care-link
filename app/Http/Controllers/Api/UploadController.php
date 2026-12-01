@@ -4,8 +4,10 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Support\RecycleThumbnail;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 
 class UploadController extends Controller
@@ -104,6 +106,25 @@ class UploadController extends Controller
         // 4) 返回可访问 URL + 相对路径
         $url = url('storage/' . $relativePath);
 
+        // 5) 回收记录图片：上传成功后同步生成缩略图（recycle-records/thumbs/）
+        //    容错兜底：生成失败仅记日志，不阻断上传，thumb 字段回退为原图路径/URL。
+        $thumbPath = $relativePath;
+        $thumbUrl  = $url;
+        if ($dir === 'recycle-records') {
+            try {
+                $generated = RecycleThumbnail::generate($relativePath);
+                if ($generated) {
+                    $thumbPath = $generated;
+                    $thumbUrl  = url('storage/' . ltrim($generated, '/'));
+                }
+            } catch (\Throwable $e) {
+                Log::warning('上传时生成回收记录缩略图失败，回退原图', [
+                    'path'  => $relativePath,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
         return response()->json([
             'code'    => 200,
             'message' => 'success',
@@ -111,6 +132,8 @@ class UploadController extends Controller
                 'url'          => $url,
                 'path'         => $relativePath,   // 相对路径，提交记录时回传此字段
                 'relativePath' => $relativePath,   // 兼容旧字段
+                'thumb_path'   => $thumbPath,      // 缩略图相对路径（生成失败则等于原图 path）
+                'thumb_url'    => $thumbUrl,       // 缩略图完整 URL（生成失败则等于原图 url）
                 'dir'          => $dir,
                 'size'         => $file->getSize(),
                 'mime'         => $file->getMimeType(),

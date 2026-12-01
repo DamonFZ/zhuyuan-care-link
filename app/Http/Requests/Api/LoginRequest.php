@@ -7,9 +7,10 @@ class LoginRequest extends ApiFormRequest
     public function rules(): array
     {
         return [
-            // 支持 email 或 account（账号）二选一登录
-            "email"    => "required_without:account|nullable|string|email",
-            "account"  => "required_without:email|nullable|string",
+            // 支持 username（用户名/姓名）、email、account 三选一登录，向后兼容
+            "username" => "required_without_all:email,account|nullable|string|max:100",
+            "email"    => "required_without_all:username,account|nullable|string|email",
+            "account"  => "required_without_all:username,email|nullable|string",
             "password" => "required|string",
         ];
     }
@@ -17,9 +18,10 @@ class LoginRequest extends ApiFormRequest
     public function messages(): array
     {
         return [
-            "email.required_without"    => "请输入登录邮箱或账号",
-            "account.required_without"  => "请输入登录邮箱或账号",
-            "password.required"         => "请输入密码",
+            "username.required_without_all" => "请输入用户名或邮箱",
+            "email.required_without_all"    => "请输入用户名或邮箱",
+            "account.required_without_all"  => "请输入用户名或邮箱",
+            "password.required"             => "请输入密码",
         ];
     }
 }

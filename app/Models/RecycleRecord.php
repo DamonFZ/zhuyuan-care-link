@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\RecycleThumbnail;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -117,6 +118,28 @@ class RecycleRecord extends Model
             fn (?string $path) => $this->resolveImageUrl($path),
             $this->display_image_paths
         )));
+    }
+
+    /**
+     * 全部现场图片的「缩略图」完整可访问 URL 数组，
+     * 与 display_image_paths / full_image_urls 顺序一一对应。
+     *
+     * 解析规则：
+     *   - 若 recycle-records/thumbs/<同名文件> 存在于 public 磁盘 → 返回缩略图完整 URL；
+     *   - 否则（缩略图未生成 / 外链图 / 非受支持目录）→ 兜底返回对应原图 full_image_url，
+     *     保证前端永远不会出现裂图。
+     *
+     * @return string[]
+     */
+    public function getThumbImageUrlsAttribute(): array
+    {
+        $result = [];
+        foreach ($this->display_image_paths as $path) {
+            $thumbUrl = RecycleThumbnail::url($path);
+            // 缩略图不存在时回退原图完整 URL；外链图 resolveImageUrl 原样返回
+            $result[] = $thumbUrl ?? ($this->resolveImageUrl($path) ?? "");
+        }
+        return $result;
     }
 
     /**

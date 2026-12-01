@@ -280,7 +280,8 @@ class RecycleRecordController extends Controller
             "amount"            => $record->amount !== null ? (float) $record->amount : null,
             "remark"            => $record->remark,
             "image_urls"        => is_array($record->image_urls) ? $record->image_urls : [],
-            "full_image_urls"   => $record->full_image_urls, // 全部图片完整 URL（含历史旧字段兼容）
+            "full_image_urls"   => $record->full_image_urls,  // 全部图片完整 URL（含历史旧字段兼容）
+            "thumb_image_urls"  => $record->thumb_image_urls, // 缩略图 URL（不存在时自动回退原图，不裂图）
             "created_at"        => $record->created_at ? $record->created_at->format("Y-m-d H:i:s") : null,
             "date"              => $record->created_at ? $record->created_at->format("Y-m-d") : null,
             // 旧字段兼容：历史 App 仍可能读取
