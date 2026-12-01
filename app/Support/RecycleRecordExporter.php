@@ -27,7 +27,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  *   - 预加载 with('user') 避免 N+1；
  *   - 表头加粗、列宽自适应、图片链接列自动换行；
  *   - 末尾追加「合计」行：条数 / 重量合计 / 金额合计；
- *   - 参考单价仅在 amount>0 且 weight>0 时计算，无除零风险；金额为空时留空。
+ *   - 金额为空时该单元格留空（不写 0）。
  */
 class RecycleRecordExporter
 {
@@ -35,21 +35,25 @@ class RecycleRecordExporter
     public const HEADERS = [
         'ID',
         '日期',
-        '录入时间',
         '回收人员',
         '重量(kg)',
         '金额(元)',
-        '参考单价(元/kg)',
         '备注',
         '图片数量',
         '图片链接',
     ];
 
-    /** 金额/重量/单价列的数值显示格式（保留 2 位小数） */
+    /** 金额/重量列的数值显示格式（保留 2 位小数） */
     private const NUMERIC_FORMAT = '0.00';
 
+    /** 重量列（从 1 开始） */
+    private const WEIGHT_COL = 4;
+
+    /** 金额列（从 1 开始） */
+    private const AMOUNT_COL = 5;
+
     /** 图片链接所在列（从 1 开始），用于自动换行 */
-    private const IMAGE_LINK_COL = 10;
+    private const IMAGE_LINK_COL = 8;
 
     public static function filename(): string
     {
@@ -120,9 +124,9 @@ class RecycleRecordExporter
         // 3) 合计行（数据行末尾）
         $sheet->setCellValue([1, $row], '合计');
         $sheet->setCellValue([2, $row], $count . ' 条');
-        $sheet->setCellValue([5, $row], round($totalWeight, 2));
+        $sheet->setCellValue([self::WEIGHT_COL, $row], round($totalWeight, 2));
         // 金额合计：无任何数据时留空，避免 0.00 误导
-        $sheet->setCellValue([6, $row], $count > 0 ? round($totalAmount, 2) : '');
+        $sheet->setCellValue([self::AMOUNT_COL, $row], $count > 0 ? round($totalAmount, 2) : '');
         $this->styleTotalRow($sheet, $row, $lastColLetter);
 
         // 4) 列宽自适应 + 图片链接列换行
@@ -157,39 +161,31 @@ class RecycleRecordExporter
     {
         $createdAt = $record->created_at instanceof Carbon ? $record->created_at : null;
         $date = $createdAt ? $createdAt->format('Y-m-d') : '';
-        $datetime = $createdAt ? $createdAt->format('Y-m-d H:i:s') : '';
 
         $weight = $record->weight;
         $amount = $record->amount;
-
-        // 参考单价：仅在金额与重量均大于 0 时计算，杜绝除零；否则留空
-        $unitPrice = ($amount !== null && (float) $amount > 0 && (float) $weight > 0)
-            ? round((float) $amount / (float) $weight, 2)
-            : null;
-
         $imageUrls = $record->full_image_urls;
 
+        // 列序：ID | 日期 | 回收人员 | 重量(kg) | 金额(元) | 备注 | 图片数量 | 图片链接
         $sheet->setCellValue([1, $row], $record->id);
         $sheet->setCellValue([2, $row], $date);
-        $sheet->setCellValue([3, $row], $datetime);
-        $sheet->setCellValue([4, $row], $record->user?->name ?? '-');
+        $sheet->setCellValue([3, $row], $record->user?->name ?? '-');
 
-        // 数值列写为真正的数字（非字符串），并应用 2 位小数格式
+        // 数值列写为真正的数字（非字符串），并应用 2 位小数格式；为空时留空
         if ($weight === null || $weight === '') {
-            $sheet->setCellValue([5, $row], '');
+            $sheet->setCellValue([self::WEIGHT_COL, $row], '');
         } else {
-            $sheet->setCellValue([5, $row], round((float) $weight, 2));
+            $sheet->setCellValue([self::WEIGHT_COL, $row], round((float) $weight, 2));
         }
         if ($amount === null || $amount === '') {
-            $sheet->setCellValue([6, $row], '');
+            $sheet->setCellValue([self::AMOUNT_COL, $row], '');
         } else {
-            $sheet->setCellValue([6, $row], round((float) $amount, 2));
+            $sheet->setCellValue([self::AMOUNT_COL, $row], round((float) $amount, 2));
         }
-        $sheet->setCellValue([7, $row], $unitPrice === null ? '' : $unitPrice);
 
-        $sheet->setCellValue([8, $row], $record->remark ?? '');
-        $sheet->setCellValue([9, $row], count($imageUrls));
-        $sheet->setCellValue([10, $row], implode("\n", $imageUrls));
+        $sheet->setCellValue([6, $row], $record->remark ?? '');
+        $sheet->setCellValue([7, $row], count($imageUrls));
+        $sheet->setCellValue([self::IMAGE_LINK_COL, $row], implode("\n", $imageUrls));
     }
 
     private function styleHeader(Worksheet $sheet, string $lastColLetter): void
@@ -220,7 +216,9 @@ class RecycleRecordExporter
         }
 
         // 数值列统一 2 位小数格式（含合计行）
-        $sheet->getStyle("E2:G{$lastRow}")->getNumberFormat()->setFormatCode(self::NUMERIC_FORMAT);
+        $wCol = Coordinate::stringFromColumnIndex(self::WEIGHT_COL);
+        $aCol = Coordinate::stringFromColumnIndex(self::AMOUNT_COL);
+        $sheet->getStyle("{$wCol}2:{$aCol}{$lastRow}")->getNumberFormat()->setFormatCode(self::NUMERIC_FORMAT);
 
         // 图片链接列自动换行（单元格内 \n 才会显示为多行）
         $imgColLetter = Coordinate::stringFromColumnIndex(self::IMAGE_LINK_COL);

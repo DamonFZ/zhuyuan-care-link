@@ -12,13 +12,16 @@ use Tests\TestCase;
 /**
  * 后台「内部回收记录」Excel 导出测试。
  *
+ * 导出列（0-based 索引）：
+ *   0 ID | 1 日期 | 2 回收人员 | 3 重量(kg) | 4 金额(元) | 5 备注 | 6 图片数量 | 7 图片链接
+ *
  * 覆盖：
  *   1. 未筛选导出全部记录 + 末尾合计行（条数/重量/金额）
  *   2. 带筛选条件时仅导出命中记录
- *   3. 金额为空 / 重量为 0 时参考单价留空，不抛除零异常
+ *   3. 金额为空时金额单元格留空；表头不含已移除的「录入时间」「参考单价」
  *   4. 图片数量与图片链接列正确
  *   5. downloadQuery 返回 StreamedResponse，文件名符合规范，内容可解析
- *   6. 导出列顺序与表头正确
+ *   6. 批量导出选中仅含勾选行 + 合计
  */
 class RecycleRecordExportTest extends TestCase
 {
@@ -54,17 +57,20 @@ class RecycleRecordExportTest extends TestCase
             $exporter->buildBinary(RecycleRecord::query()->with('user')->cursor())
         );
 
-        // 表头行
+        // 表头行：列数为 8，且不含已移除的「录入时间」「参考单价」
         $this->assertSame(RecycleRecordExporter::HEADERS, $rows[0]);
+        $this->assertCount(8, $rows[0]);
+        $this->assertNotContains('录入时间', $rows[0]);
+        $this->assertNotContains('参考单价(元/kg)', $rows[0]);
         // 1 表头 + 3 数据 + 1 合计 = 5 行
         $this->assertCount(5, $rows);
 
-        // 合计行（最后一行）
+        // 合计行（最后一行）：索引 3=重量、4=金额
         $total = $rows[count($rows) - 1];
         $this->assertSame('合计', $total[0]);
         $this->assertSame('3 条', $total[1]);
-        $this->assertEqualsWithDelta(6.5, (float) $total[4], 0.001); // 重量合计 2.5+1+3
-        $this->assertEqualsWithDelta(16.0, (float) $total[5], 0.001); // 金额合计 10+0+6
+        $this->assertEqualsWithDelta(6.5, (float) $total[3], 0.001); // 重量合计 2.5+1+3
+        $this->assertEqualsWithDelta(16.0, (float) $total[4], 0.001); // 金额合计 10+0+6
     }
 
     /** 2. 带筛选：仅导出命中记录 */
@@ -85,25 +91,24 @@ class RecycleRecordExportTest extends TestCase
 
         // 表头 + 2 数据 + 合计 = 4 行；不包含乙员工
         $this->assertCount(4, $rows);
-        $names = array_column(array_slice($rows, 1, -1), 3); // 回收人员列
+        $names = array_column(array_slice($rows, 1, -1), 2); // 回收人员列（索引 2）
         $this->assertSame(['甲员工', '甲员工'], $names);
         $this->assertNotContains('乙员工', $names);
 
         // 合计仅汇总甲员工：重量 3、金额 6
         $total = $rows[count($rows) - 1];
         $this->assertSame('2 条', $total[1]);
-        $this->assertEqualsWithDelta(3.0, (float) $total[4], 0.001);
-        $this->assertEqualsWithDelta(6.0, (float) $total[5], 0.001);
+        $this->assertEqualsWithDelta(3.0, (float) $total[3], 0.001);
+        $this->assertEqualsWithDelta(6.0, (float) $total[4], 0.001);
     }
 
-    /** 3. 金额为空 / 重量为 0：参考单价留空，不抛除零异常 */
-    public function test_unit_price_empty_when_amount_or_weight_invalid_no_division_by_zero(): void
+    /** 3. 金额为空时金额单元格留空（不写 0.00），且导出不抛异常 */
+    public function test_amount_empty_cell_stays_blank_and_no_error(): void
     {
         $u = $this->makeUser('李四');
-        $r1 = $this->makeRecord($u, ['weight' => 2.0, 'amount' => null]);  // 金额空
-        $r2 = $this->makeRecord($u, ['weight' => 2.0, 'amount' => 0.00]);  // 金额为 0
-        $r3 = $this->makeRecord($u, ['weight' => 0.0, 'amount' => 5.00]);  // 重量为 0（防除零）
-        $r4 = $this->makeRecord($u, ['weight' => 2.5, 'amount' => 10.00]); // 正常：单价 4
+        $this->makeRecord($u, ['weight' => 2.0, 'amount' => null]);  // 金额空
+        $this->makeRecord($u, ['weight' => 2.0, 'amount' => 0.00]);  // 金额为 0（应写 0.00，非空）
+        $this->makeRecord($u, ['weight' => 0.0, 'amount' => 5.00]);  // 重量为 0
 
         $exporter = new RecycleRecordExporter();
 
@@ -112,14 +117,13 @@ class RecycleRecordExportTest extends TestCase
             $exporter->buildBinary(RecycleRecord::query()->with('user')->orderBy('id')->cursor())
         );
 
-        // 行 1..4 对应 r1..r4；参考单价在第 7 列（索引 6）
-        $this->assertEmpty($rows[1][6], '金额为空时参考单价应留空');
-        $this->assertEmpty($rows[2][6], '金额为 0 时参考单价应留空');
-        $this->assertEmpty($rows[3][6], '重量为 0 时参考单价应留空（不可除零）');
-        $this->assertEqualsWithDelta(4.0, (float) $rows[4][6], 0.001); // 10/2.5 = 4
+        // 行 1：金额为空 → 金额列（索引 4）应留空
+        $this->assertEmpty($rows[1][4], '金额为空时金额单元格应留空');
+        // 行 2：金额为 0 → 应写为 0（数值），不是空
+        $this->assertEqualsWithDelta(0.0, (float) $rows[2][4], 0.001);
     }
 
-    /** 4. 图片数量与图片链接列 */
+    /** 4. 图片数量与图片链接列（索引 6 / 7） */
     public function test_image_count_and_links_columns(): void
     {
         $u = $this->makeUser('王五');
@@ -135,9 +139,9 @@ class RecycleRecordExportTest extends TestCase
         );
 
         $dataRow = $rows[1];
-        $this->assertSame(2, (int) $dataRow[8]); // 图片数量
-        $this->assertStringContainsString('storage/recycle-records/a.jpg', $dataRow[9]);
-        $this->assertStringContainsString('storage/recycle-records/b.png', $dataRow[9]);
+        $this->assertSame(2, (int) $dataRow[6]); // 图片数量（索引 6）
+        $this->assertStringContainsString('storage/recycle-records/a.jpg', $dataRow[7]); // 图片链接（索引 7）
+        $this->assertStringContainsString('storage/recycle-records/b.png', $dataRow[7]);
     }
 
     /** 5. downloadQuery 返回 StreamedResponse，文件名规范，内容可解析 */
@@ -188,7 +192,7 @@ class RecycleRecordExportTest extends TestCase
         $this->assertCount(4, $rows); // 表头 + 2 数据 + 合计
         $total = $rows[count($rows) - 1];
         $this->assertSame('2 条', $total[1]);
-        $this->assertEqualsWithDelta(3.0, (float) $total[4], 0.001);
-        $this->assertEqualsWithDelta(6.0, (float) $total[5], 0.001);
+        $this->assertEqualsWithDelta(3.0, (float) $total[3], 0.001);
+        $this->assertEqualsWithDelta(6.0, (float) $total[4], 0.001);
     }
 }
