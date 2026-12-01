@@ -6,6 +6,7 @@ use App\Models\RecycleRecord;
 use App\Models\User;
 use App\Support\RecycleRecordExporter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Tests\TestCase;
 
@@ -13,7 +14,7 @@ use Tests\TestCase;
  * 后台「内部回收记录」Excel 导出测试。
  *
  * 导出列（0-based 索引）：
- *   0 ID | 1 日期 | 2 回收人员 | 3 重量(kg) | 4 金额(元) | 5 备注 | 6 图片数量 | 7 图片链接
+ *   0 ID | 1 日期 | 2 回收人员 | 3 重量(kg) | 4 金额(元) | 5 备注 | 6 图片数量 | 7 现场图片 | 8 图片链接
  *
  * 覆盖：
  *   1. 未筛选导出全部记录 + 末尾合计行（条数/重量/金额）
@@ -22,6 +23,7 @@ use Tests\TestCase;
  *   4. 图片数量与图片链接列正确
  *   5. downloadQuery 返回 StreamedResponse，文件名符合规范，内容可解析
  *   6. 批量导出选中仅含勾选行 + 合计
+ *   7. 「现场图片」列内嵌缩略图：成功嵌入 / 超过上限截断 / 文件缺失静默跳过
  */
 class RecycleRecordExportTest extends TestCase
 {
@@ -57,9 +59,9 @@ class RecycleRecordExportTest extends TestCase
             $exporter->buildBinary(RecycleRecord::query()->with('user')->cursor())
         );
 
-        // 表头行：列数为 8，且不含已移除的「录入时间」「参考单价」
+        // 表头行：列数为 9，且不含已移除的「录入时间」「参考单价」
         $this->assertSame(RecycleRecordExporter::HEADERS, $rows[0]);
-        $this->assertCount(8, $rows[0]);
+        $this->assertCount(9, $rows[0]);
         $this->assertNotContains('录入时间', $rows[0]);
         $this->assertNotContains('参考单价(元/kg)', $rows[0]);
         // 1 表头 + 3 数据 + 1 合计 = 5 行
@@ -140,8 +142,99 @@ class RecycleRecordExportTest extends TestCase
 
         $dataRow = $rows[1];
         $this->assertSame(2, (int) $dataRow[6]); // 图片数量（索引 6）
-        $this->assertStringContainsString('storage/recycle-records/a.jpg', $dataRow[7]); // 图片链接（索引 7）
-        $this->assertStringContainsString('storage/recycle-records/b.png', $dataRow[7]);
+        $this->assertStringContainsString('storage/recycle-records/a.jpg', $dataRow[8]); // 图片链接（索引 8）
+        $this->assertStringContainsString('storage/recycle-records/b.png', $dataRow[8]);
+    }
+
+    /** 在 fake public 磁盘上生成一张真实 PNG（200x150，4:3），返回其相对路径 */
+    private function putFakeImage(string $relative): string
+    {
+        $img = imagecreatetruecolor(200, 150);
+        $color = imagecolorallocate($img, 255, 0, 0);
+        imagefilledrectangle($img, 0, 0, 199, 149, $color);
+        ob_start();
+        imagepng($img);
+        $blob = ob_get_clean();
+        imagedestroy($img);
+        Storage::disk('public')->put($relative, $blob);
+
+        return $relative;
+    }
+
+    /** 7a. 「现场图片」列成功内嵌缩略图，且锚定到正确行 */
+    public function test_embed_images_into_excel(): void
+    {
+        Storage::fake('public');
+        $p1 = $this->putFakeImage('recycle-records/embed_a.png');
+        $p2 = $this->putFakeImage('recycle-records/embed_b.png');
+
+        $u = $this->makeUser('周八');
+        $this->makeRecord($u, [
+            'image_urls' => [$p1, $p2],
+            'weight'     => 1.0,
+            'amount'     => null,
+        ]);
+
+        $exporter = new RecycleRecordExporter();
+        $binary = $exporter->buildBinary(RecycleRecord::query()->with('user')->cursor());
+        $parsed = RecycleRecordExporter::parseDrawings($binary);
+
+        // 2 张图都嵌进去了，且都锚定在第 2 行的「现场图片」列（H 列）；
+        // 原图 200x150（4:3）等比缩为 80x60
+        $this->assertCount(2, $parsed['drawings']);
+        foreach ($parsed['drawings'] as $d) {
+            $this->assertSame('H2', $d['coordinates']);
+            $this->assertSame(80, $d['width']);
+            $this->assertSame(60, $d['height']);
+        }
+        // 行高被撑开（> 默认 0）
+        $this->assertArrayHasKey(2, $parsed['row_heights']);
+        $this->assertGreaterThan(60.0, $parsed['row_heights'][2]);
+
+        // 单元格数值仍正确：图片数量=2
+        $rows = RecycleRecordExporter::parseToArray($binary);
+        $this->assertSame(2, (int) $rows[1][6]);
+    }
+
+    /** 7b. 单条记录图片超过上限时，仅嵌入前 9 张，图片数量仍报总数 */
+    public function test_embed_images_capped_at_max(): void
+    {
+        Storage::fake('public');
+        $paths = [];
+        for ($i = 0; $i < 10; $i++) {
+            $paths[] = $this->putFakeImage("recycle-records/cap_{$i}.png");
+        }
+
+        $u = $this->makeUser('吴九');
+        $this->makeRecord($u, ['image_urls' => $paths, 'weight' => 1.0]);
+
+        $exporter = new RecycleRecordExporter();
+        $binary = $exporter->buildBinary(RecycleRecord::query()->with('user')->cursor());
+        $parsed = RecycleRecordExporter::parseDrawings($binary);
+
+        $this->assertCount(9, $parsed['drawings'], '最多嵌入 9 张');
+        $rows = RecycleRecordExporter::parseToArray($binary);
+        $this->assertSame(10, (int) $rows[1][6], '图片数量列仍报全部 10 张');
+    }
+
+    /** 7c. 图片文件缺失时静默跳过，不抛异常，图片数量列不受影响 */
+    public function test_embed_missing_image_skipped_gracefully(): void
+    {
+        Storage::fake('public');
+        $u = $this->makeUser('郑十');
+        $this->makeRecord($u, [
+            'image_urls' => ['recycle-records/does_not_exist.png'],
+            'weight'     => 1.0,
+        ]);
+
+        $exporter = new RecycleRecordExporter();
+        // 不抛异常即通过
+        $binary = $exporter->buildBinary(RecycleRecord::query()->with('user')->cursor());
+        $parsed = RecycleRecordExporter::parseDrawings($binary);
+
+        $this->assertCount(0, $parsed['drawings'], '文件不存在不应嵌入图片');
+        $rows = RecycleRecordExporter::parseToArray($binary);
+        $this->assertSame(1, (int) $rows[1][6], '图片数量列仍计为 1');
     }
 
     /** 5. downloadQuery 返回 StreamedResponse，文件名规范，内容可解析 */
