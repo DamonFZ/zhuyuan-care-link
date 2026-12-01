@@ -27,14 +27,18 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  *   - 同步生成 .xlsx 并直接 streamDownload，不依赖队列，Nginx + PHP-FPM 点击即下载；
  *   - 基于传入的查询（已含筛选/搜索/排序）导出，不绕过表格筛选；
  *   - 预加载 with('user') 避免 N+1；
- *   - 「现场图片」列内嵌缩略图（本地优先用方向校正后的缓存缩略图，外链下载后嵌入）；
- *   - 表头加粗、列宽自适应、图片链接列自动换行；
- *   - 末尾追加「合计」行：条数 / 重量合计 / 金额合计；
+ *   - 「导出包含图片」开关（默认 false）：
+ *       false → 仅导出纯数据列（ID/日期/回收人员/重量/金额/备注/图片数量），
+ *               不读取/不嵌入任何图片文件，行高紧凑，导出快；
+ *       true  → 额外追加「现场图片」列并嵌入缩略图（本地优先用方向校正后的缓存缩略图，
+ *               外链下载后嵌入），文件名加「含图」标识；
+ *   - 永不导出「图片链接」文本列，避免表格过宽；
+ *   - 表头加粗、列宽自适应；末尾追加「合计」行：条数 / 重量合计 / 金额合计；
  *   - 金额为空时该单元格留空（不写 0）。
  */
 class RecycleRecordExporter
 {
-    /** 导出列顺序（与需求一一对应） */
+    /** 纯数据列（不含图片时的完整列） */
     public const HEADERS = [
         'ID',
         '日期',
@@ -43,9 +47,10 @@ class RecycleRecordExporter
         '金额(元)',
         '备注',
         '图片数量',
-        '现场图片',
-        '图片链接',
     ];
+
+    /** 含图片时在末尾追加的列名 */
+    public const IMAGE_HEADER = '现场图片';
 
     /** 金额/重量列的数值显示格式（保留 2 位小数） */
     private const NUMERIC_FORMAT = '0.00';
@@ -59,11 +64,8 @@ class RecycleRecordExporter
     /** 图片数量列（从 1 开始） */
     private const IMAGE_COUNT_COL = 7;
 
-    /** 内嵌缩略图列（从 1 开始） */
+    /** 内嵌缩略图列（从 1 开始，仅 $includeImages=true 时存在） */
     private const IMAGE_EMBED_COL = 8;
-
-    /** 图片链接所在列（从 1 开始），用于自动换行 */
-    private const IMAGE_LINK_COL = 9;
 
     /** 单条记录最多内嵌多少张图（控制行高与文件体积） */
     private const MAX_EMBED_IMAGES = 9;
@@ -74,42 +76,52 @@ class RecycleRecordExporter
     /** 本次生成过程中产生的临时文件，save 后统一清理 */
     private array $tempFiles = [];
 
-    public static function filename(): string
+    /**
+     * 按开关返回实际导出的表头列。
+     *
+     * @return array<int, string>
+     */
+    public static function headers(bool $includeImages = false): array
     {
-        return '内部回收记录_' . now()->format('Ymd_His') . '.xlsx';
+        return $includeImages ? array_merge(self::HEADERS, [self::IMAGE_HEADER]) : self::HEADERS;
+    }
+
+    public static function filename(bool $includeImages = false): string
+    {
+        return '内部回收记录_' . ($includeImages ? '含图_' : '') . now()->format('Ymd_His') . '.xlsx';
     }
 
     /**
      * 导出当前筛选/搜索/排序命中的全部记录（用于列表头部「导出 Excel」按钮）。
      */
-    public function downloadQuery(Builder $query, ?string $filename = null): StreamedResponse
+    public function downloadQuery(Builder $query, bool $includeImages = false, ?string $filename = null): StreamedResponse
     {
         // 预加载关联，避免循环里访问 $record->user 产生 N+1
         $query->with('user');
 
         return $this->streamResponse(
-            $this->buildBinary($query->cursor()),
-            $filename
+            $this->buildBinary($query->cursor(), $includeImages),
+            $filename ?? static::filename($includeImages)
         );
     }
 
     /**
      * 导出勾选的指定记录（用于表格批量操作「导出选中」）。
      */
-    public function downloadRecords(Collection $records, ?string $filename = null): StreamedResponse
+    public function downloadRecords(Collection $records, bool $includeImages = false, ?string $filename = null): StreamedResponse
     {
         $records->load('user');
 
         return $this->streamResponse(
-            $this->buildBinary($records),
-            $filename
+            $this->buildBinary($records, $includeImages),
+            $filename ?? static::filename($includeImages)
         );
     }
 
     /**
      * 生成 .xlsx 二进制内容（供测试直接解析校验）。
      */
-    public function buildBinary(iterable $records): string
+    public function buildBinary(iterable $records, bool $includeImages = false): string
     {
         $this->tempFiles = [];
 
@@ -117,11 +129,12 @@ class RecycleRecordExporter
         $sheet = $spreadsheet->getActiveSheet();
         $sheet->setTitle('回收记录');
 
-        $lastCol = count(self::HEADERS);
+        $headers = self::headers($includeImages);
+        $lastCol = count($headers);
         $lastColLetter = Coordinate::stringFromColumnIndex($lastCol);
 
         // 1) 表头
-        foreach (self::HEADERS as $i => $header) {
+        foreach ($headers as $i => $header) {
             $sheet->setCellValue([$i + 1, 1], $header);
         }
         $this->styleHeader($sheet, $lastColLetter);
@@ -132,7 +145,7 @@ class RecycleRecordExporter
         $totalAmount = 0.0;
         $count = 0;
         foreach ($records as $record) {
-            $this->writeRow($sheet, $row, $record);
+            $this->writeRow($sheet, $row, $record, $includeImages);
 
             $totalWeight += (float) ($record->weight ?? 0);
             if ($record->amount !== null) {
@@ -150,8 +163,8 @@ class RecycleRecordExporter
         $sheet->setCellValue([self::AMOUNT_COL, $row], $count > 0 ? round($totalAmount, 2) : '');
         $this->styleTotalRow($sheet, $row, $lastColLetter);
 
-        // 4) 列宽自适应 + 图片链接列换行
-        $this->styleColumns($sheet, $lastCol, $row);
+        // 4) 列宽自适应（含图时现场图片列单独固定宽度）
+        $this->styleColumns($sheet, $lastCol, $row, $includeImages);
 
         // 5) 输出二进制（Drawing 在 save 时读取临时文件，故临时文件清理放 finally）
         ob_start();
@@ -188,7 +201,7 @@ class RecycleRecordExporter
         );
     }
 
-    private function writeRow(Worksheet $sheet, int $row, RecycleRecord $record): void
+    private function writeRow(Worksheet $sheet, int $row, RecycleRecord $record, bool $includeImages): void
     {
         $createdAt = $record->created_at instanceof Carbon ? $record->created_at : null;
         $date = $createdAt ? $createdAt->format('Y-m-d') : '';
@@ -197,7 +210,7 @@ class RecycleRecordExporter
         $amount = $record->amount;
         $imageUrls = $record->full_image_urls;
 
-        // 列序：ID | 日期 | 回收人员 | 重量(kg) | 金额(元) | 备注 | 图片数量 | 现场图片 | 图片链接
+        // 列序：ID | 日期 | 回收人员 | 重量(kg) | 金额(元) | 备注 | 图片数量 | [现场图片]
         $sheet->setCellValue([1, $row], $record->id);
         $sheet->setCellValue([2, $row], $date);
         $sheet->setCellValue([3, $row], $record->user?->name ?? '-');
@@ -217,10 +230,10 @@ class RecycleRecordExporter
         $sheet->setCellValue([6, $row], $record->remark ?? '');
         $sheet->setCellValue([self::IMAGE_COUNT_COL, $row], count($imageUrls));
 
-        // 「现场图片」列：内嵌缩略图（display_image_paths 与 full_image_urls 顺序一一对应）
-        $this->embedImages($sheet, $row, $record->display_image_paths);
-
-        $sheet->setCellValue([self::IMAGE_LINK_COL, $row], implode("\n", $imageUrls));
+        // 仅开关打开时才嵌入图片（不读取任何图片文件，保证默认导出快且行高紧凑）
+        if ($includeImages) {
+            $this->embedImages($sheet, $row, $record->display_image_paths);
+        }
     }
 
     /**
@@ -382,27 +395,24 @@ class RecycleRecordExporter
             ->getStartColor()->setRGB('FEF3C7');
     }
 
-    private function styleColumns(Worksheet $sheet, int $lastCol, int $lastRow): void
+    private function styleColumns(Worksheet $sheet, int $lastCol, int $lastRow, bool $includeImages): void
     {
         // 列宽自适应；「现场图片」列是浮动图片，autosize 测不到内容，需单独固定宽度
         for ($col = 1; $col <= $lastCol; $col++) {
-            if ($col === self::IMAGE_EMBED_COL) {
+            if ($includeImages && $col === self::IMAGE_EMBED_COL) {
                 continue;
             }
             $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($col))->setAutoSize(true);
         }
-        $embedColLetter = Coordinate::stringFromColumnIndex(self::IMAGE_EMBED_COL);
-        $sheet->getColumnDimension($embedColLetter)->setWidth(12);
+        if ($includeImages) {
+            $embedColLetter = Coordinate::stringFromColumnIndex(self::IMAGE_EMBED_COL);
+            $sheet->getColumnDimension($embedColLetter)->setWidth(12);
+        }
 
         // 数值列统一 2 位小数格式（含合计行）
         $wCol = Coordinate::stringFromColumnIndex(self::WEIGHT_COL);
         $aCol = Coordinate::stringFromColumnIndex(self::AMOUNT_COL);
         $sheet->getStyle("{$wCol}2:{$aCol}{$lastRow}")->getNumberFormat()->setFormatCode(self::NUMERIC_FORMAT);
-
-        // 图片链接列自动换行（单元格内 \n 才会显示为多行）
-        $imgColLetter = Coordinate::stringFromColumnIndex(self::IMAGE_LINK_COL);
-        $sheet->getStyle("{$imgColLetter}2:{$imgColLetter}{$lastRow}")
-            ->getAlignment()->setWrapText(true);
     }
 
     /**

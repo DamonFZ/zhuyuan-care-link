@@ -259,7 +259,16 @@ class RecycleRecordResource extends Resource
                         ->icon('heroicon-o-arrow-down-tray')
                         ->color('success')
                         ->deselectRecordsAfterCompletion()
-                        ->action(fn (Collection $records) => app(RecycleRecordExporter::class)->downloadRecords($records)),
+                        ->modalHeading('导出选中记录')
+                        ->modalSubmitActionLabel('开始导出')
+                        ->form([
+                            Forms\Components\Checkbox::make('includeImages')
+                                ->label('导出包含图片（嵌入现场照片，导出较慢）')
+                                ->default(false)
+                                ->live(),
+                        ])
+                        ->action(fn (Collection $records, array $data) => app(RecycleRecordExporter::class)
+                            ->downloadRecords($records, (bool) ($data['includeImages'] ?? false))),
                     Tables\Actions\DeleteBulkAction::make(),
                 ]),
             ]);
