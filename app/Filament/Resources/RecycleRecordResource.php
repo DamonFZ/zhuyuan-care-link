@@ -4,6 +4,7 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\RecycleRecordResource\Pages;
 use App\Models\RecycleRecord;
+use App\Support\RecycleRecordExporter;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Infolists\Components\ImageEntry;
@@ -15,6 +16,7 @@ use Filament\Tables;
 use Filament\Tables\Columns\Summarizers\Sum;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 
 /**
  * 【机构内部回收员工】回收记录管理
@@ -251,6 +253,13 @@ class RecycleRecordResource extends Resource
             ])
             ->bulkActions([
                 Tables\Actions\BulkActionGroup::make([
+                    // 批量导出勾选的记录（与头部导出共用同一套列/合计逻辑）
+                    Tables\Actions\BulkAction::make('exportSelected')
+                        ->label('导出选中')
+                        ->icon('heroicon-o-arrow-down-tray')
+                        ->color('success')
+                        ->deselectRecordsAfterCompletion()
+                        ->action(fn (Collection $records) => app(RecycleRecordExporter::class)->downloadRecords($records)),
                     Tables\Actions\DeleteBulkAction::make(),
                 ]),
             ]);
