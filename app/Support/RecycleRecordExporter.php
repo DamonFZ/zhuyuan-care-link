@@ -28,13 +28,20 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  *   - 基于传入的查询（已含筛选/搜索/排序）导出，不绕过表格筛选；
  *   - 预加载 with('user') 避免 N+1；
  *   - 「导出包含图片」开关（默认 false）：
- *       false → 仅导出纯数据列（ID/日期/回收人员/重量/金额/备注/图片数量），
+ *       false → 仅导出 7 个纯数据列（ID/日期/回收人员/重量/金额/备注/图片数量），
  *               不读取/不嵌入任何图片文件，行高紧凑，导出快；
- *       true  → 额外追加「现场图片」列并嵌入缩略图（本地优先用方向校正后的缓存缩略图，
- *               外链下载后嵌入），文件名加「含图」标识；
+ *       true  → 在数据列右侧连续展开 3 个图片列（现场图片1/2/3，即 H/I/J），
+ *               每行最多嵌入前 3 张「原图」（等比盒适配，不读 thumbs/ 缩略图），
+ *               有图行固定行高、图片列固定列宽，文件名加「含图」标识；
  *   - 永不导出「图片链接」文本列，避免表格过宽；
- *   - 表头加粗、列宽自适应；末尾追加「合计」行：条数 / 重量合计 / 金额合计；
+ *   - 表头加粗、数据列列宽自适应；末尾追加「合计」行：条数 / 重量合计 / 金额合计；
  *   - 金额为空时该单元格留空（不写 0）。
+ *
+ * 尺寸口径（单一主口径，避免列宽字符/行高 pt/图片 px 混用漂移）：
+ *   - 图片列列宽：IMAGE_COL_WIDTH（字符），由列宽驱动；
+ *   - 有图行行高：IMAGE_ROW_HEIGHT（pt），由行高驱动；
+ *   - 图片像素：IMAGE_MAX_W × IMAGE_MAX_H（px）盒子，由 setWidthAndHeight 等比适配，
+ *     换算只在这一处收敛，不在循环中重复写列宽/行高。
  */
 class RecycleRecordExporter
 {
@@ -49,8 +56,12 @@ class RecycleRecordExporter
         '图片数量',
     ];
 
-    /** 含图片时在末尾追加的列名 */
-    public const IMAGE_HEADER = '现场图片';
+    /** 含图片时在数据列右侧连续展开的图片列表头（对应列 H/I/J） */
+    public const IMAGE_HEADERS = [
+        '现场图片1',
+        '现场图片2',
+        '现场图片3',
+    ];
 
     /** 金额/重量列的数值显示格式（保留 2 位小数） */
     private const NUMERIC_FORMAT = '0.00';
@@ -64,16 +75,37 @@ class RecycleRecordExporter
     /** 图片数量列（从 1 开始） */
     private const IMAGE_COUNT_COL = 7;
 
-    /** 内嵌缩略图列（从 1 开始，仅 $includeImages=true 时存在） */
-    private const IMAGE_EMBED_COL = 8;
+    /** 第一个图片列（从 1 开始）。三列依次为 8/9/10，对应列字母 H/I/J */
+    private const IMAGE_COL_START = 8;
 
-    /** 单条记录最多内嵌多少张图（控制行高与文件体积） */
-    private const MAX_EMBED_IMAGES = 9;
+    /** 图片列数量（横向铺开的列数 = 每行最大嵌入张数） */
+    private const IMAGE_COL_COUNT = 3;
 
-    /** 内嵌缩略图边长（px，等比缩放） */
-    private const THUMB_SIZE = 80;
+    /** 每行最多嵌入的图片张数（取前 N 张横向放入 现场图片1..N） */
+    private const MAX_EMBED_IMAGES = 3;
 
-    /** 本次生成过程中产生的临时文件，save 后统一清理 */
+    /** 每个图片列的统一列宽（字符宽） */
+    private const IMAGE_COL_WIDTH = 20;
+
+    /** 有图行的统一行高（pt）——仅适配单张图片高度，不按图片数量成倍拉高 */
+    private const IMAGE_ROW_HEIGHT = 95;
+
+    /** 图片等比盒适配的最大像素尺寸（已含列宽/行高换算后的留白） */
+    private const IMAGE_MAX_W = 130;
+
+    private const IMAGE_MAX_H = 115;
+
+    /** 图片在单元格内的留白（px），避免压线或覆盖相邻单元格边框 */
+    private const IMAGE_OFFSET_X = 4;
+
+    private const IMAGE_OFFSET_Y = 4;
+
+    /** 含图导出的内存/超时兜底（批量嵌入原图可能占用较高内存） */
+    private const MEMORY_LIMIT = '512M';
+
+    private const TIME_LIMIT = 180;
+
+    /** 本次生成过程中产生的临时文件（仅外链下载产生），save 后统一清理 */
     private array $tempFiles = [];
 
     /**
@@ -83,7 +115,7 @@ class RecycleRecordExporter
      */
     public static function headers(bool $includeImages = false): array
     {
-        return $includeImages ? array_merge(self::HEADERS, [self::IMAGE_HEADER]) : self::HEADERS;
+        return $includeImages ? array_merge(self::HEADERS, self::IMAGE_HEADERS) : self::HEADERS;
     }
 
     public static function filename(bool $includeImages = false): string
@@ -125,6 +157,12 @@ class RecycleRecordExporter
     {
         $this->tempFiles = [];
 
+        // 批量嵌入原图可能占用较高内存，按需放宽内存与超时
+        if ($includeImages) {
+            @ini_set('memory_limit', self::MEMORY_LIMIT);
+            @set_time_limit(self::TIME_LIMIT);
+        }
+
         $spreadsheet = new Spreadsheet();
         $sheet = $spreadsheet->getActiveSheet();
         $sheet->setTitle('回收记录');
@@ -163,10 +201,10 @@ class RecycleRecordExporter
         $sheet->setCellValue([self::AMOUNT_COL, $row], $count > 0 ? round($totalAmount, 2) : '');
         $this->styleTotalRow($sheet, $row, $lastColLetter);
 
-        // 4) 列宽自适应（含图时现场图片列单独固定宽度）
+        // 4) 列宽（数据列自适应，图片列固定宽度）——只在末尾收敛写一次，避免循环覆盖
         $this->styleColumns($sheet, $lastCol, $row, $includeImages);
 
-        // 5) 输出二进制（Drawing 在 save 时读取临时文件，故临时文件清理放 finally）
+        // 5) 输出二进制（Drawing 在 save 时读取文件，故临时文件清理放 finally）
         ob_start();
         try {
             $writer = new Xlsx($spreadsheet);
@@ -208,9 +246,10 @@ class RecycleRecordExporter
 
         $weight = $record->weight;
         $amount = $record->amount;
+        // 图片数量：该条记录的实际总张数（不截断，与实际嵌入张数解耦）
         $imageUrls = $record->full_image_urls;
 
-        // 列序：ID | 日期 | 回收人员 | 重量(kg) | 金额(元) | 备注 | 图片数量 | [现场图片]
+        // 列序：ID | 日期 | 回收人员 | 重量(kg) | 金额(元) | 备注 | 图片数量 | [现场图片1 现场图片2 现场图片3]
         $sheet->setCellValue([1, $row], $record->id);
         $sheet->setCellValue([2, $row], $date);
         $sheet->setCellValue([3, $row], $record->user?->name ?? '-');
@@ -237,85 +276,103 @@ class RecycleRecordExporter
     }
 
     /**
-     * 把一条记录的图片以内嵌缩略图形式锚定到「现场图片」列，竖排排列。
-     * 最多嵌入 MAX_EMBED_IMAGES 张；解析失败的图片静默跳过，不阻断导出。
+     * 把一条记录的图片以「原图」形式横向锚定到右侧连续的 现场图片1/2/3 列。
+     * 每行最多嵌入 MAX_EMBED_IMAGES 张（取前 N 张），依次放入 H/I/J 列；
+     * 解析失败 / 文件缺失的图片静默跳过，不阻断导出。
      */
     private function embedImages(Worksheet $sheet, int $row, array $relativePaths): int
     {
-        $colLetter = Coordinate::stringFromColumnIndex(self::IMAGE_EMBED_COL);
+        // 每行最多前 MAX_EMBED_IMAGES 张，横向依次放入 现场图片1/2/3 列
+        $paths = array_slice($relativePaths, 0, self::MAX_EMBED_IMAGES);
         $embedded = 0;
-        $offsetY = 2;
-        $limit = min(count($relativePaths), self::MAX_EMBED_IMAGES);
 
-        for ($i = 0; $i < $limit; $i++) {
-            $file = $this->resolveThumbFile($relativePaths[$i]);
+        foreach ($paths as $i => $relative) {
+            $file = $this->resolveImageFile($relative);
             if ($file === null) {
                 continue;
             }
-            $this->tempFiles[] = $file;
 
-            // 按缩略图实际尺寸显示（makeThumb 已把最长边压到 ≤80 且保持比例），
-            // 关闭比例缩放，避免 setWidth/setHeight 互相覆盖导致尺寸漂移
-            $info = @getimagesize($file);
-            $w = $info ? (int) $info[0] : self::THUMB_SIZE;
-            $h = $info ? (int) $info[1] : self::THUMB_SIZE;
+            // H / I / J（IMAGE_COL_START + 0/1/2）
+            $colLetter = Coordinate::stringFromColumnIndex(self::IMAGE_COL_START + $i);
 
             $drawing = new Drawing();
+            // setPath 会读取原图尺寸（setSizesAndType），后续等比缩放才有正确基准
             $drawing->setPath($file);
             $drawing->setCoordinates($colLetter . $row);
-            $drawing->setResizeProportional(false);
-            $drawing->setWidth($w);
-            $drawing->setHeight($h);
-            $drawing->setOffsetX(2);
-            $drawing->setOffsetY($offsetY);
+            // 等比缩放：把原图按比例适配进 IMAGE_MAX_W × IMAGE_MAX_H 盒子，不拉伸不变形
+            $drawing->setResizeProportional(true);
+            $drawing->setWidthAndHeight(self::IMAGE_MAX_W, self::IMAGE_MAX_H);
+            // 单元格内留白，避免压线或覆盖相邻单元格
+            $drawing->setOffsetX(self::IMAGE_OFFSET_X);
+            $drawing->setOffsetY(self::IMAGE_OFFSET_Y);
             $drawing->setWorksheet($sheet);
 
-            $offsetY += $h + 4;
             $embedded++;
         }
 
         if ($embedded > 0) {
-            // 行高按实际堆叠高度撑开（px → pt，1px ≈ 0.75pt），避免图片被相邻行遮挡
-            $sheet->getRowDimension($row)->setRowHeight(($offsetY + 6) * 0.75);
+            // 行高仅适配单张图片高度（不按图片数量成倍拉高）；无图行保持默认紧凑行高
+            $sheet->getRowDimension($row)->setRowHeight(self::IMAGE_ROW_HEIGHT);
         }
 
         return $embedded;
     }
 
     /**
-     * 把一条图片路径解析为可嵌入的本地缩略图文件路径（80px JPEG 临时文件）。
-     * 失败返回 null（调用方跳过该图）。
+     * 把一条图片路径解析为可直接嵌入的「原图」本地文件绝对路径。
+     *  - 本地相对路径 → 返回 public 磁盘上的原图绝对路径（不读 thumbs/ 缩略图）；
+     *  - http(s) 外链 → 下载到临时文件并校验；
+     *  - 文件不存在 / 无法读取 / 非图片 → 返回 null（调用方静默跳过）。
+     *
+     * 注意：本地原图路径不加入 tempFiles，避免误删原始文件；仅外链产生的临时文件会被清理。
      */
-    private function resolveThumbFile(string $path): ?string
+    private function resolveImageFile(string $path): ?string
     {
         $path = ltrim($path, '/');
 
         if (str_starts_with($path, 'http')) {
-            // 外链：下载到临时文件再缩放（allow_url_fopen 需开启）
             $blob = $this->downloadRemote($path);
             if ($blob === null) {
                 return null;
             }
-            $src = tempnam(sys_get_temp_dir(), 'rre_src_');
-            file_put_contents($src, $blob);
-            try {
-                return $this->makeThumb($src);
-            } finally {
-                @unlink($src);
+            $tmp = tempnam(sys_get_temp_dir(), 'rre_img_');
+            if ($tmp === false || file_put_contents($tmp, $blob) === false) {
+                @unlink($tmp);
+
+                return null;
             }
+            if (! $this->isReadableImage($tmp)) {
+                @unlink($tmp);
+
+                return null;
+            }
+            $this->tempFiles[] = $tmp;
+
+            return $tmp;
         }
 
-        // 本地图：优先用方向已校正的缓存缩略图，不存在则现场生成并缓存，失败回退原图
         $disk = Storage::disk('public');
         if (! $disk->exists($path)) {
             return null;
         }
-        $thumbRel = RecycleThumbnail::exists($path)
-            ? RecycleThumbnail::thumbRelativePath($path)
-            : RecycleThumbnail::generate($path);
-        $srcRel = $thumbRel ?? $path;
+        $absolute = $disk->path($path);
+        if (! $this->isReadableImage($absolute)) {
+            return null;
+        }
 
-        return $this->makeThumb($disk->path($srcRel));
+        // 原图路径（如 .../storage/app/public/recycle-records/xxx.jpg），不含 /thumbs/
+        return $absolute;
+    }
+
+    /** 校验文件存在、可读且为合法图片（getimagesize 能取到宽高） */
+    private function isReadableImage(string $file): bool
+    {
+        if (! is_file($file) || ! is_readable($file)) {
+            return false;
+        }
+        $info = @getimagesize($file);
+
+        return $info !== false && ! empty($info[0]) && ! empty($info[1]);
     }
 
     /** 下载远程图片二进制，失败返回 null */
@@ -328,51 +385,6 @@ class RecycleRecordExporter
         $blob = @file_get_contents($url, false, $ctx);
 
         return ($blob === false || $blob === '') ? null : $blob;
-    }
-
-    /**
-     * 用 GD 把源图等比缩放为 THUMB_SIZE 见方的 JPEG，写入临时文件并返回其路径。
-     * 任何失败返回 null，不抛异常。
-     */
-    private function makeThumb(string $srcPath): ?string
-    {
-        if (! extension_loaded('gd') || ! is_file($srcPath)) {
-            return null;
-        }
-        $info = @getimagesize($srcPath);
-        if ($info === false || empty($info[0]) || empty($info[1])) {
-            return null;
-        }
-        [$sw, $sh, $type] = $info;
-
-        $source = match ($type) {
-            IMAGETYPE_JPEG => function_exists('imagecreatefromjpeg') ? @imagecreatefromjpeg($srcPath) : null,
-            IMAGETYPE_PNG  => function_exists('imagecreatefrompng') ? @imagecreatefrompng($srcPath) : null,
-            IMAGETYPE_WEBP => function_exists('imagecreatefromwebp') ? @imagecreatefromwebp($srcPath) : null,
-            IMAGETYPE_GIF  => function_exists('imagecreatefromgif') ? @imagecreatefromgif($srcPath) : null,
-            default        => null,
-        };
-        if (! $source) {
-            return null;
-        }
-
-        // 等比缩放至 THUMB_SIZE 见方内（不放大原图）
-        $ratio = min(self::THUMB_SIZE / $sw, self::THUMB_SIZE / $sh, 1);
-        $dw = max(1, (int) round($sw * $ratio));
-        $dh = max(1, (int) round($sh * $ratio));
-
-        $thumb = imagecreatetruecolor($dw, $dh);
-        $white = imagecolorallocate($thumb, 255, 255, 255);
-        imagefilledrectangle($thumb, 0, 0, $dw, $dh, $white);
-        imagecopyresampled($thumb, $source, 0, 0, 0, 0, $dw, $dh, $sw, $sh);
-
-        $tmp = tempnam(sys_get_temp_dir(), 'rre_thumb_') . '.jpg';
-        $ok = imagejpeg($thumb, $tmp, 75);
-
-        imagedestroy($source);
-        imagedestroy($thumb);
-
-        return $ok ? $tmp : null;
     }
 
     private function styleHeader(Worksheet $sheet, string $lastColLetter): void
@@ -397,16 +409,16 @@ class RecycleRecordExporter
 
     private function styleColumns(Worksheet $sheet, int $lastCol, int $lastRow, bool $includeImages): void
     {
-        // 列宽自适应；「现场图片」列是浮动图片，autosize 测不到内容，需单独固定宽度
+        $imageColEnd = $includeImages ? self::IMAGE_COL_START + self::IMAGE_COL_COUNT - 1 : -1;
+
+        // 单次遍历收敛：数据列自适应，图片列（浮动图片，autosize 测不到内容）固定宽度
         for ($col = 1; $col <= $lastCol; $col++) {
-            if ($includeImages && $col === self::IMAGE_EMBED_COL) {
-                continue;
+            $letter = Coordinate::stringFromColumnIndex($col);
+            if ($includeImages && $col >= self::IMAGE_COL_START && $col <= $imageColEnd) {
+                $sheet->getColumnDimension($letter)->setWidth(self::IMAGE_COL_WIDTH);
+            } else {
+                $sheet->getColumnDimension($letter)->setAutoSize(true);
             }
-            $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($col))->setAutoSize(true);
-        }
-        if ($includeImages) {
-            $embedColLetter = Coordinate::stringFromColumnIndex(self::IMAGE_EMBED_COL);
-            $sheet->getColumnDimension($embedColLetter)->setWidth(12);
         }
 
         // 数值列统一 2 位小数格式（含合计行）
@@ -441,7 +453,7 @@ class RecycleRecordExporter
     /**
      * 测试辅助：解析二进制中的内嵌图片集合与各行行高，便于断言插图是否成功。
      *
-     * @return array{drawings: array<int, array{coordinates:string,width:int,height:int}>, row_heights: array<int, float>}
+     * @return array{drawings: array<int, array{coordinates:string,width:int,height:int,path:string}>, row_heights: array<int, float>}
      */
     public static function parseDrawings(string $binary): array
     {
@@ -457,6 +469,7 @@ class RecycleRecordExporter
                     'coordinates' => $d->getCoordinates(),
                     'width'       => $d->getWidth(),
                     'height'      => $d->getHeight(),
+                    'path'        => $d->getPath(),
                 ];
             }
 

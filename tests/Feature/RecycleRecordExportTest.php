@@ -14,8 +14,8 @@ use Tests\TestCase;
  * 后台「内部回收记录」Excel 导出测试。
  *
  * 导出列（0-based 索引）：
- *   includeImages=false（默认）：0 ID | 1 日期 | 2 回收人员 | 3 重量(kg) | 4 金额(元) | 5 备注 | 6 图片数量
- *   includeImages=true：在末尾追加 7 现场图片
+ *   includeImages=false（默认）：0 ID | 1 日期 | 2 回收人员 | 3 重量(kg) | 4 金额(元) | 5 备注 | 6 图片数量（共 7 列）
+ *   includeImages=true：在末尾追加 7 现场图片1 | 8 现场图片2 | 9 现场图片3（共 10 列，对应 H/I/J）
  *   「图片链接」列在任何开关状态下都不存在。
  *
  * 覆盖：
@@ -23,9 +23,9 @@ use Tests\TestCase;
  *   2. 带筛选条件时仅导出命中记录
  *   3. 金额为空时金额单元格留空
  *   4. 无论开关是否打开，均不导出「图片链接」列
- *   5. includeImages=false：无「现场图片」列、0 个嵌入图、行高紧凑
- *   6. includeImages=true：含「现场图片」列且正常嵌入图片
- *   7. 图片超过上限截断 / 文件缺失静默跳过
+ *   5. includeImages=false：无图片列、0 个嵌入图、行高紧凑
+ *   6. includeImages=true：含 现场图片1/2/3 三列且正常嵌入图片（原图、等比、横向 H/I/J）
+ *   7. 超过 3 张仅嵌入前 3 张且坐标落在 H/I/J / 文件缺失静默跳过 / 路径不含 /thumbs/
  *   8. includeImages=true 时筛选条件依然生效
  *   9. 文件名含图时带「含图」标识，否则不带
  *   10. downloadQuery / downloadRecords 走通完整下载链路
@@ -190,12 +190,12 @@ class RecycleRecordExportTest extends TestCase
         $this->assertSame(2, (int) $rows[1][6]);
     }
 
-    /** 6. includeImages=true：含「现场图片」列且正常嵌入图片 */
-    public function test_include_images_true_has_embed_column_and_embeds_images(): void
+    /** 6. includeImages=true：含 现场图片1/2/3 三列，原图横向嵌入 H/I，等比缩放、路径不含缩略图 */
+    public function test_include_images_true_has_embed_columns_and_embeds_original_images(): void
     {
         Storage::fake('public');
-        $p1 = $this->putFakeImage('recycle-records/on_a.png');
-        $p2 = $this->putFakeImage('recycle-records/on_b.png');
+        $p1 = $this->putFakeImage('recycle-records/on_a.png'); // 200x150
+        $p2 = $this->putFakeImage('recycle-records/on_b.png'); // 200x150
         $u = $this->makeUser('周八');
         $this->makeRecord($u, ['image_urls' => [$p1, $p2], 'weight' => 1.0, 'amount' => null]);
 
@@ -204,32 +204,43 @@ class RecycleRecordExportTest extends TestCase
 
         $rows = RecycleRecordExporter::parseToArray($binary);
         $this->assertSame(RecycleRecordExporter::headers(true), $rows[0]);
-        $this->assertCount(8, $rows[0]);
-        $this->assertContains('现场图片', $rows[0]);
+        $this->assertCount(10, $rows[0]);
+        $this->assertContains('现场图片1', $rows[0]);
+        $this->assertContains('现场图片2', $rows[0]);
+        $this->assertContains('现场图片3', $rows[0]);
         $this->assertNotContains('图片链接', $rows[0]);
 
-        // 2 张图都嵌进去了，锚定在第 2 行 H 列（现场图片列），原图 200x150 等比缩为 80x60
+        // 2 张图横向依次锚定到第 2 行的 H、I 列（不堆在同一列）
         $parsed = RecycleRecordExporter::parseDrawings($binary);
         $this->assertCount(2, $parsed['drawings']);
+        $coords = array_column($parsed['drawings'], 'coordinates');
+        sort($coords);
+        $this->assertSame(['H2', 'I2'], $coords);
+
         foreach ($parsed['drawings'] as $d) {
-            $this->assertSame('H2', $d['coordinates']);
-            $this->assertSame(80, $d['width']);
-            $this->assertSame(60, $d['height']);
+            // 等比盒适配：不超过最大盒子（130x115），且保持原图 4:3 比例
+            $this->assertLessThanOrEqual(130, $d['width']);
+            $this->assertLessThanOrEqual(115, $d['height']);
+            $this->assertEqualsWithDelta(4 / 3, $d['width'] / $d['height'], 0.05);
+            // 嵌入的是原图，不是 thumbs/ 缩略图
+            $this->assertStringNotContainsString('/thumbs/', $d['path']);
+            $this->assertStringNotContainsString('rre_thumb_', $d['path']);
         }
-        // 行高被撑开
+
+        // 有图行：行高仅适配单张图片高度（固定 95pt，不按张数倍增）
         $this->assertArrayHasKey(2, $parsed['row_heights']);
-        $this->assertGreaterThan(60.0, $parsed['row_heights'][2]);
+        $this->assertSame(95.0, $parsed['row_heights'][2]);
 
         // 图片数量仍正确（索引 6）
         $this->assertSame(2, (int) $rows[1][6]);
     }
 
-    /** 7a. 单条记录图片超过上限时，仅嵌入前 9 张，图片数量仍报总数 */
-    public function test_embed_images_capped_at_max(): void
+    /** 7a. 单条记录超过 3 张（如 5 张）时，仅嵌入前 3 张，且坐标横向落在 H/I/J 三列；图片数量仍报总数 */
+    public function test_embed_images_capped_at_three_and_spread_across_h_i_j(): void
     {
         Storage::fake('public');
         $paths = [];
-        for ($i = 0; $i < 10; $i++) {
+        for ($i = 0; $i < 5; $i++) {
             $paths[] = $this->putFakeImage("recycle-records/cap_{$i}.png");
         }
         $u = $this->makeUser('吴九');
@@ -239,9 +250,23 @@ class RecycleRecordExportTest extends TestCase
         $binary = $exporter->buildBinary(RecycleRecord::query()->with('user')->cursor(), true);
         $parsed = RecycleRecordExporter::parseDrawings($binary);
 
-        $this->assertCount(9, $parsed['drawings'], '最多嵌入 9 张');
+        // 每行最多嵌入 3 张，横向依次放入 H/I/J（不堆在同一列）
+        $this->assertCount(3, $parsed['drawings'], '最多嵌入 3 张');
+        $coords = array_column($parsed['drawings'], 'coordinates');
+        sort($coords);
+        $this->assertSame(['H2', 'I2', 'J2'], $coords, '前 3 张应落在连续的 H/I/J 列');
+
+        // 全部为原图路径，不含缩略图目录
+        foreach ($parsed['drawings'] as $d) {
+            $this->assertStringNotContainsString('/thumbs/', $d['path']);
+        }
+
+        // 图片数量列仍报实际总张数（5 张，不截断）
         $rows = RecycleRecordExporter::parseToArray($binary);
-        $this->assertSame(10, (int) $rows[1][6], '图片数量列仍报全部 10 张');
+        $this->assertSame(5, (int) $rows[1][6], '图片数量列仍报全部 5 张');
+
+        // 行高仍为单图高度（不因 5 张被成倍拉高）
+        $this->assertSame(95.0, $parsed['row_heights'][2]);
     }
 
     /** 7b. 图片文件缺失时静默跳过，不抛异常，图片数量列不受影响 */
@@ -340,7 +365,7 @@ class RecycleRecordExportTest extends TestCase
         $respTrue->sendContent();
         $binTrue = ob_get_clean();
         $rowsTrue = RecycleRecordExporter::parseToArray($binTrue);
-        $this->assertContains('现场图片', $rowsTrue[0]);
+        $this->assertContains('现场图片1', $rowsTrue[0]);
     }
 
     /** 10b. downloadRecords（批量导出选中，默认不含图）也工作且含合计 */
