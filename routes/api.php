@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\ActivityController;
+use App\Http\Controllers\Api\AppVersionController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\HomeController;
 use App\Http\Controllers\Api\MerchantController;
@@ -26,6 +27,8 @@ Route::post("/login",        [AuthController::class, "login"]);
 Route::get("/slides",       [HomeController::class, "getSlides"]);
 // 志愿活动列表（首页展示，无需登录）
 Route::get("/activities",   [ActivityController::class, "index"]);
+// App 在线更新：最新版本检查（公开，未登录/登录页强更也能拉取）
+Route::get("/app/latest-version", [AppVersionController::class, "latestVersion"]);
 
 
 // ===== Sanctum 受保护路由 =====
