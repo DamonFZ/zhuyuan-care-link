@@ -65,7 +65,7 @@ return [
 
     'temporary_file_upload' => [
         'disk' => null,        // Example: 'local', 's3'              | Default: 'default'
-        'rules' => ['required', 'file', 'max:102400'], // 100MB：放行 30~50MB 的 APK 上传（默认仅 12MB 会被拦截）
+        'rules' => ['required', 'file', 'max:204800'], // 100MB：放行 30~50MB 的 APK 上传（默认仅 12MB 会被拦截）
         'directory' => null,   // Example: 'tmp'                      | Default: 'livewire-tmp'
         'middleware' => null,  // Example: 'throttle:5,1'             | Default: 'throttle:60,1'
         'preview_mimes' => [   // Supported file types for temporary pre-signed file URLs...
